@@ -1,53 +1,149 @@
-# ESP32 Timing & Jitter Benchmark: Arduino vs. FreeRTOS vs. Bare-Metal Style
+# ESP32 Real-Time Timing & Jitter Benchmark
 
-An empirical study measuring periodic task determinism (1 ms GPIO toggle over 10,000 samples) across three software abstraction layers on the ESP32 (`160 MHz` fixed CPU clock, `1000 Hz` RTOS tick rate).
+A multi-tier benchmarking suite for measuring scheduling determinism, interrupt latency, and clock jitter across three abstraction levels on the **ESP32** (running at **160 MHz**, `CONFIG_FREERTOS_HZ = 1000`, pinned to **Core 1**):
 
-## 1. Benchmark Summary Table
-
-All tests were executed on an **ESP32 (rev v3.1)** locked at **160 MHz** (`160,000 cycles` = `1.000 ms` ideal period) over `10,000` samples (`10` warmup samples discarded).
-
-| Abstraction Layer | Condition | Expected (cycles) | Min (cycles) | Max (cycles) | Average (cycles) | Max Jitter (cycles) | Max Jitter (µs) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Bare-Metal Style (Registers)** | Idle (Core 1) | 160,000 | 159,998 | 160,002 | 160,000 | **2** | **0.0125 µs** |
-| **Bare-Metal Style (Registers)** | Under ISR Load (137 µs timer) | 160,000 | 157,024 | 162,979 | 160,000 | **2,979** | **18.6187 µs** |
-| **FreeRTOS + ESP-IDF HAL** | Idle (Core 0) | 160,000 | 160,000 | 160,000 | 160,000 | **0** | **0.0000 µs** |
-| **FreeRTOS + ESP-IDF HAL** | Under Task Load (Priority 5 vs 1) | 160,000 | 158,406 | 161,594 | 160,000 | **1,594** | **9.9625 µs** |
-| **Arduino Framework** | Idle (Core 1) | 160,000 | 159,954 | 160,050 | 160,000 | **50** | **0.3125 µs** |
-| **Arduino Framework** | Under Task Load (Equal Priority 1) | 160,000 | 66,402 | 253,598 | 160,009 | **93,598** | **584.9875 µs** |
+1. **Level 1 (`freertos_benchmark.c`)** — FreeRTOS + ESP-IDF HAL (`vTaskDelayUntil` + `gpio_set_level`)
+2. **Level 2 (`bare_metal_benchmark.c`)** — Bare-Metal Polling (CPU cycle counter `CCOUNT` busy-wait + direct `GPIO.out_w1ts`/`w1tc` registers)
+3. **Level 3 (`arduino_benchmark.cpp`)** — Arduino Framework (`micros()` polling + `digitalWrite` inside `loopTask`)
 
 ---
 
-## 2. Key Architectural Findings
+## Architecture & Test Matrix
 
-### A. Bare-Metal Style (Direct Register Polling)
-* **Idle (`0.0125 µs` jitter):** Polling the hardware CPU cycle counter (`esp_cpu_get_cycle_count()`) and toggling GPIO 26 directly via `GPIO.out_w1ts` / `GPIO.out_w1tc` achieves sub-15-nanosecond precision. The ±2 cycle spread reflects the 4-instruction granularity of the `while` polling loop.
-* **Under ISR Load (`18.62 µs` jitter):** When a non-harmonic hardware timer interrupt (`137 µs` period) fires on Core 1, the CPU pauses the main loop to service the ISR. Because the loop tracks an absolute deadline (`next_deadline += period_cycles`), any delayed toggle (`162,979` cycles) is immediately compensated on the next sample (`157,024` cycles), resulting in **zero long-term clock drift** (`9,999,000 µs` exact total runtime).
+Each benchmark toggles **GPIO 26** every **1,000 µs (1 kHz)** for `N_SAMPLES = 10,000` iterations (~10 seconds), recording the exact CPU cycle count immediately before each pin toggle.
 
-### B. FreeRTOS + ESP-IDF HAL (`vTaskDelayUntil`)
-* **Idle (`0.00 µs` jitter):** Both the 160 MHz CPU clock and the 1000 Hz RTOS tick timer derive from the same physical crystal oscillator. Without competing tasks, the scheduler wakes the task at the exact same cycle offset every millisecond.
-* **Under Task Load (`9.96 µs` jitter):** Pinning `periodic_task` (Priority 5) and `busy_task` (Priority 1) to Core 0 demonstrates **preemptive scheduling**. Whenever `busy_task` enters a critical section (`portENTER_CRITICAL`), interrupts are temporarily masked for ~10 µs (`1,594` cycles), delaying the 1 ms tick interrupt. Once interrupts re-enable, FreeRTOS immediately preempts `busy_task` and restores the schedule on the following tick.
+| Level | File | Wake Mechanism | GPIO Method | Supported Build Flags |
+| :--- | :--- | :--- | :--- | :--- |
+| **1** | `freertos_benchmark.c` | `vTaskDelayUntil()` (1 ms tick) | `gpio_set_level()` | `(none)`, `-DENABLE_LOAD` |
+| **2** | `bare_metal_benchmark.c` | `esp_cpu_get_cycle_count()` spin | `GPIO.out_w1ts` / `w1tc` | `(none)`, `-DENABLE_ISR_LOAD`, `-DENABLE_MASKED` |
+| **3** | `arduino_benchmark.cpp` | `micros()` spin loop | `digitalWrite()` | `(none)`, `-DENABLE_LOAD`, `-DBENCH_LOOP_PRIO=5` |
 
-### C. Arduino Framework (`micros()` + `digitalWrite()`)
-* **Idle (`0.31 µs` jitter):** Arduino's `setup()` and `loop()` run inside a hidden FreeRTOS task (`loopTask`, Priority 1) on Core 1. Calling `micros()` (64-bit APB timer division) and `digitalWrite()` (pin lookup + register masking) introduces ±50 cycles of software overhead compared to bare-metal registers.
-* **Under Task Load (`584.99 µs` jitter):** Because `loopTask` runs at **Priority 1**—the exact same priority as `busy_task`—FreeRTOS cannot preempt `busy_task` immediately. Instead, the two tasks share Core 1 via **round-robin time-slicing** every 1 ms tick (`252,886` cycles late followed by `67,110` cycles catch-up), degrading timing accuracy by nearly **60×** compared to prioritized FreeRTOS tasks.
-
----
-
-## 3. Repository Structure
-
-* `README.md` — Full benchmark report, methodology, and analysis.
-* `freertos_benchmark.c` — Level 1: ESP-IDF FreeRTOS implementation (`IDLE` and `UNDER_LOAD` modes).
-* `bare_metal_benchmark.c` — Level 2: Register-level polling implementation (`IDLE` and `ISR_LOAD` modes).
-* `arduino_benchmark.cpp` — Level 3: Arduino framework implementation (`IDLE` and `UNDER_LOAD` modes).
-* `platformio.ini` — Multi-environment PlatformIO configuration (`espidf` at 1000 Hz tick + `arduino` at 160 MHz).
+### Stress Modes
+* **Idle (`none`)**: Only the benchmark task runs on `BENCH_CORE` (Core 1).
+* **Task Load (`-DENABLE_LOAD`)**: Spawns a priority-1 `busy` task on the same core performing arithmetic/RNG work and brief `portENTER_CRITICAL` spinlocks (simulating driver critical sections).
+* **ISR Load (`-DENABLE_ISR_LOAD`)**: Fires a hardware `gptimer` ISR every **137 µs** (prime period to sweep across the 1,000 µs phase) executing simulated peripheral work (~8.5 µs max).
+* **Interrupts Masked (`-DENABLE_MASKED`)**: Wraps 110 periods (~110 ms, safely under the 300 ms interrupt watchdog) in `portENTER_CRITICAL` to isolate pure hardware clock behavior.
 
 ---
 
-## 4. How to Reproduce
+## Understanding the Statistics (`bench_stats.h`)
 
-1. **ESP-IDF / FreeRTOS & Bare-Metal (`[env:esp32dev_idf]`):**
-   * Set `CONFIG_FREERTOS_HZ=1000` and `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y` in `sdkconfig.defaults`.
-   * Toggle `#define TEST_MODE` at the top of `freertos_benchmark.c` or `bare_metal_benchmark.c` to switch between Idle and Load tests.
-2. **Arduino (`[env:esp32dev_arduino]`):**
-   * Use `setCpuFrequencyMhz(160);` at the start of `setup()` to match the 160 MHz hardware baseline (Arduino defaults to 240 MHz on ESP32).
-   * Uncomment `#define ENABLE_LOAD` in `arduino_benchmark.cpp` to spawn the equal-priority competing task on Core 1.
+To avoid startup transients, the first `WARMUP = 10` samples are discarded, leaving `m = N_SAMPLES - WARMUP - 1` (`9,989` samples in standard runs) for analysis. All deltas use unsigned 32-bit subtraction before casting to `int32_t` to handle `CCOUNT` rollover cleanly.
+
+### 1. Period Error (`period[k]`)
+Measures cycle-to-cycle interval consistency:
+\[\text{period}[k] = (\text{stamps}[i] - \text{stamps}[i-1]) - \text{expected\_cycles}\]
+* **Interpretation**: Shows immediate step-to-step stability. Because the schedule uses an absolute target (`vTaskDelayUntil` or `next_deadline += period`), a single late wake-up produces **two** spikes: a positive error when late, followed by an equal negative error on the next cycle as it catches back up.
+* **`periods off by > 1 us`**: Counts samples where \(\vert{}\text{period}[k]\vert{} > \text{CPU\_MHZ}\) (160 cycles at 160 MHz).
+
+### 2. Lateness vs. Ideal (`lateness[k]`)
+Measures phase deviation against an ideal, drift-free clock anchored at `stamps[warmup]`:
+\[\text{raw\_late}[k] = (\text{stamps}[i] - \text{stamps}[\text{warmup}]) - (i - \text{warmup}) \times \text{expected\_cycles}\]
+\[\text{lateness}[k] = \text{raw\_late}[k] - \min(\text{raw\_late})\]
+* **Interpretation**: A single delayed wake-up appears **once** rather than twice, and any long-term clock drift appears as a linear trend. Subtracting \(\min(\text{raw\_late})\) normalizes the baseline to `0.00 µs` so constant wake-up/interrupt latency offsets disappear (and if `stamps[warmup]` itself was delayed, subtracting the minimum re-anchors the grid to the earliest on-time sample).
+
+### 3. Percentiles (`p0`, `p50`, `p99`, `p99.9`, `p100`)
+The arrays are sorted via `qsort` and sampled at `0%` (min), `50%` (median), `99%`, `99.9%`, and `100%` (worst-case max) in both raw CPU cycles and microseconds (`cycles / CPU_MHZ`).
+
+---
+
+## Benchmark Results (160 MHz, Core 1)
+
+### Summary Table
+
+| Benchmark Mode | Off > 1 µs | Period Error (`p50` / `p99` / `p100`) | Lateness vs. Ideal (`p50` / `p99` / `p100`) | Max Masked / ISR |
+| :--- | :---: | :---: | :---: | :---: |
+| **Bare-metal (Masked)** | `0.00%` | `-0.01` / `+0.04` / `+0.04 µs` | `0.03` / `0.04` / `0.04 µs` | — |
+| **Bare-metal (Idle)** | `0.00%` | `0.00` / `0.00` / `0.00 µs` | `0.00` / `0.00` / `0.00 µs` | — |
+| **Bare-metal (ISR 137 µs)** | `17.50%` | `0.00` / `+11.70` / `+12.70 µs` | `0.00` / `+11.70` / `+12.70 µs` | `8.48 µs` (ISR) |
+| **FreeRTOS + HAL (Idle)** | `0.00%` | `0.00` / `0.00` / `0.00 µs` | `0.00` / `0.00` / `0.00 µs` | — |
+| **FreeRTOS + HAL (Load)** | `0.22%` | `0.00` / `+0.24` / `+281.86 µs` | `281.73` / `281.97` / `292.07 µs` | `35.21 µs` (Crit) |
+| **Arduino (Idle, Prio 1)** | `0.00%` | `-0.05` / `+0.05` / `+0.05 µs` | `0.00` / `0.05` / `0.05 µs` | — |
+| **Arduino (Load, Prio 1)** | `98.74%` | `+0.21` / `+588.88` / `+598.19 µs` | `0.53` / `589.04` / `598.69 µs` | `1014.43 µs` (Crit) |
+| **Arduino (Load, Prio 5)** | `0.00%` | `0.00` / `0.00` / `0.00 µs` | `0.00` / `0.00` / `0.00 µs` | `0.00 µs` *(starved)* |
+
+---
+
+### Graphical Comparison
+
+#### 1. Worst-Case Lateness vs. Ideal (`p100` Jitter, Log-Scaled Visual)
+```text
+Bare-metal (Masked)      |▏ 0.04 µs
+Bare-metal (Idle)        |  0.00 µs
+FreeRTOS + HAL (Idle)    |  0.00 µs
+Arduino (Idle, Prio 1)   |▏ 0.05 µs
+Arduino (Load, Prio 5)*  |  0.00 µs  (*busy_task starved)
+Bare-metal (ISR 137 µs)  |███ 12.70 µs
+FreeRTOS + HAL (Load)    |██████████████████████████████ 292.07 µs
+Arduino (Load, Prio 1)   |████████████████████████████████████████████████████████████ 598.69 µs
+                         +---------+---------+---------+---------+---------+---------+
+                         0        100       200       300       400       500       600 µs
+```
+
+#### 2. Tail Latency (`p99` Lateness vs. Ideal)
+```text
+Bare-metal (Masked)      |▏ 0.04 µs
+Bare-metal (Idle)        |  0.00 µs
+FreeRTOS + HAL (Idle)    |  0.00 µs
+Arduino (Idle, Prio 1)   |▏ 0.05 µs
+Bare-metal (ISR 137 µs)  |██ 11.70 µs
+FreeRTOS + HAL (Load)    |████████████████████████████ 281.97 µs
+Arduino (Load, Prio 1)   |███████████████████████████████████████████████████████████ 589.04 µs
+                         +---------+---------+---------+---------+---------+---------+
+                         0        100       200       300       400       500       600 µs
+```
+
+#### 3. Percentage of Periods Off by > 1 µs
+```text
+Bare-metal (Masked)      |   0.00 %
+Bare-metal (Idle)        |   0.00 %
+FreeRTOS + HAL (Idle)    |   0.00 %
+Arduino (Idle, Prio 1)   |   0.00 %
+Arduino (Load, Prio 5)*  |   0.00 %
+FreeRTOS + HAL (Load)    |▏  0.22 %  (22 / 9,989 samples)
+Bare-metal (ISR 137 µs)  |██████████▌ 17.50 % (1,748 / 9,989 samples)
+Arduino (Load, Prio 1)   |███████████████████████████████████████████████████████████▍ 98.74 %
+                         +---------+---------+---------+---------+---------+---------+
+                         0%       20%       40%       60%       80%       100%
+```
+
+---
+
+## Key Engineering Insights
+
+1. **Cooperative RTOS Blocking vs. Spin-Waiting (`Arduino Prio 1` vs. `Prio 5`)**:
+   * At default priority (`1`), Arduino's `loopTask` shares Core 1 equally with `busy_task`. FreeRTOS time-slices them every 1 ms tick, causing **98.74%** of periods to miss by up to **~598 µs**.
+   * Raising `loopTask` to priority `5` eliminates jitter (`0.00 µs`), **but completely starves** `busy_task` (`0 cycles` executed) because `micros()` busy-waiting never yields. In production, use `vTaskDelayUntil()` (Level 1) so lower-priority tasks and the Task Watchdog (`TWDT`) can run.
+2. **Why `FreeRTOS + HAL (Load)` shows `p50 = 281.73 µs` lateness**:
+   * Notice that `period error` has `p50 = 0.00 µs` and only `0.22%` of periods off by > 1 µs, yet median lateness is `281.73 µs`. This occurs because `stamps[warmup]` itself was delayed by ~281.73 µs during an early preemption, while subsequent ticks snapped back to the exact 1 ms hardware tick grid (`min_late = -281.73 µs`), shifting the normalized zero-baseline.
+3. **Hardware ISR Preemption (`Bare-metal ISR Load`)**:
+   * Even without RTOS context switches, a 137 µs hardware timer ISR (~8.48 µs body + interrupt entry/exit overhead) hits 17.5% of polling deadlines, bounding worst-case jitter to **12.70 µs**.
+
+---
+
+## Building & Running (PlatformIO)
+
+Configure `platformio.ini` using `BENCH_APP` and `BENCH_DEFS`:
+
+```ini
+; Example: ESP-IDF FreeRTOS Benchmark with Load
+[env:freertos_load]
+platform = espressif32
+framework = espidf
+board = esp32dev
+board_build.cmake_extra_args = -DBENCH_APP=1 -DBENCH_DEFS=ENABLE_LOAD
+
+; Example: ESP-IDF Bare-Metal with 137 us ISR Load
+[env:baremetal_isr]
+platform = espressif32
+framework = espidf
+board = esp32dev
+board_build.cmake_extra_args = -DBENCH_APP=2 -DBENCH_DEFS=ENABLE_ISR_LOAD
+
+; Example: Arduino Framework with Load at Priority 5
+[env:arduino_load_p5]
+platform = espressif32
+framework = arduino
+board = esp32dev
+build_flags = -DBENCH_APP=3 -DENABLE_LOAD -DBENCH_LOOP_PRIO=5
+```
