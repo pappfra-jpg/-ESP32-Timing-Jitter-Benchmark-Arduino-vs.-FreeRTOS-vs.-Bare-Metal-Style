@@ -1,13 +1,31 @@
 /*
- * Level 3: Arduino Framework Timing & Jitter Benchmark
- * Hardware: ESP32 locked to 160 MHz | loopTask runs on Core 1 @ Priority 1
+ * Level 3: Arduino framework timing & jitter benchmark.
+ *
+ * Modes (build flags in platformio.ini):
+ *   (none)             idle
+ *   -DENABLE_LOAD      a busy task (priority 1) pinned to the same core as loopTask
+ *   -DBENCH_LOOP_PRIO=5  raise loopTask's priority for the run (default: leave at 1)
+ *
+ * Note: Arduino's setup()/loop() run inside the FreeRTOS task "loopTask",
+ * normally on core 1, so BENCH_CORE should stay 1 in this environment.
  */
+#ifndef BENCH_APP
+#define BENCH_APP 0
+#endif
+
+#if BENCH_APP == 3
 
 #include <Arduino.h>
 #include "esp_cpu.h"
+#include "esp_timer.h"
+#include "bench_stats.h"
 
-// Uncomment the line below to enable the competing background task on Core 1
-// #define ENABLE_LOAD
+#if ESP_IDF_VERSION_MAJOR < 5
+#define esp_cpu_get_cycle_count() esp_cpu_get_ccount()
+#endif
+#ifndef BENCH_CORE
+#define BENCH_CORE 1
+#endif
 
 #define PIN         26
 #define N_SAMPLES   10000
@@ -19,6 +37,7 @@ static uint32_t stamps[N_SAMPLES];
 
 #ifdef ENABLE_LOAD
 static TaskHandle_t busy_handle = NULL;
+static volatile uint32_t crit_max_cycles = 0;
 
 static void busy_task(void *arg) {
     volatile uint32_t sink = 0;
@@ -29,11 +48,14 @@ static void busy_task(void *arg) {
         for (int i = 0; i < 500; i++) {
             sink += (i * 3) ^ esp_random();
         }
+        uint32_t c0 = esp_cpu_get_cycle_count();
         portENTER_CRITICAL(&spinlock);
         for (volatile int j = 0; j < 50; j++) {
             sink++;
         }
         portEXIT_CRITICAL(&spinlock);
+        uint32_t c = esp_cpu_get_cycle_count() - c0;
+        if (c > crit_max_cycles) crit_max_cycles = c;
 
         if (++loop_counter >= 200) {
             loop_counter = 0;
@@ -44,28 +66,36 @@ static void busy_task(void *arg) {
 #endif
 
 void setup() {
-    setCpuFrequencyMhz(160); // Lock CPU to 160 MHz to match ESP-IDF baseline
+    setCpuFrequencyMhz(CPU_MHZ);     // Arduino defaults to 240 MHz; match the IDF runs
     Serial.begin(115200);
     delay(1000);
 
     pinMode(PIN, OUTPUT);
 
-#ifdef ENABLE_LOAD
-    // Pin background task to Core 1 (same core and priority as Arduino loopTask)
-    xTaskCreatePinnedToCore(busy_task, "busy", 2048, NULL, 1, &busy_handle, 1);
+#ifdef BENCH_LOOP_PRIO
+    vTaskPrioritySet(NULL, BENCH_LOOP_PRIO);
 #endif
 
+#ifdef ENABLE_LOAD
+    xTaskCreatePinnedToCore(busy_task, "busy", 2048, NULL, 1, &busy_handle, BENCH_CORE);
+#endif
+
+    const uint32_t expected = (uint32_t)CPU_MHZ * PERIOD_US;
     int level = LOW;
+    int64_t t_first_us = 0, t_last_us = 0;
     uint32_t next_us = micros() + PERIOD_US;
 
     for (int i = 0; i < N_SAMPLES; i++) {
         while ((int32_t)(micros() - next_us) < 0) {
-            // Wait for next microsecond boundary
+            // wait for the next microsecond boundary
         }
 
-        stamps[i] = esp_cpu_get_cycle_count();
+        stamps[i] = esp_cpu_get_cycle_count();   // stamp first, then toggle
         level = !level;
         digitalWrite(PIN, level);
+
+        if (i == 0)             t_first_us = esp_timer_get_time();
+        if (i == N_SAMPLES - 1) t_last_us  = esp_timer_get_time();
 
         next_us += PERIOD_US;
     }
@@ -76,41 +106,38 @@ void setup() {
     }
 #endif
 
-    uint32_t expected = (uint32_t)CPU_MHZ * PERIOD_US;
-    uint32_t min_c = UINT32_MAX, max_c = 0;
-    uint64_t sum = 0;
-    uint32_t max_dev = 0;
-    int count = 0;
+    uint32_t span_cycles = stamps[N_SAMPLES - 1] - stamps[0];
+    int64_t span_us = t_last_us - t_first_us;
 
-    for (int i = WARMUP + 1; i < N_SAMPLES; i++) {
-        uint32_t diff = stamps[i] - stamps[i - 1];
-        if (diff < min_c) min_c = diff;
-        if (diff > max_c) max_c = diff;
-        sum += diff;
-        count++;
-
-        uint32_t dev = (diff > expected) ? (diff - expected) : (expected - diff);
-        if (dev > max_dev) max_dev = dev;
-    }
-
-    uint32_t total_cycles = stamps[N_SAMPLES - 1] - stamps[0];
-    uint32_t total_us = total_cycles / CPU_MHZ;
-    uint32_t avg = (uint32_t)(sum / count);
-    float max_dev_us = (float)max_dev / (float)CPU_MHZ;
-
-    Serial.printf("Total time    : %lu us (expected ~%d us)\n", (unsigned long)total_us, (N_SAMPLES - 1) * PERIOD_US);
 #ifdef ENABLE_LOAD
-    Serial.println("--- Arduino Framework, Under Task Load ---");
+    printf("\n=== Arduino, under task load ===\n");
 #else
-    Serial.println("--- Arduino Framework, Idle ---");
+    printf("\n=== Arduino, idle ===\n");
 #endif
-    Serial.printf("Expected      : %lu cycles\n", (unsigned long)expected);
-    Serial.printf("Min           : %lu cycles\n", (unsigned long)min_c);
-    Serial.printf("Max           : %lu cycles\n", (unsigned long)max_c);
-    Serial.printf("Average       : %lu cycles\n", (unsigned long)avg);
-    Serial.printf("Max deviation : %lu cycles (%.4f us)\n", (unsigned long)max_dev, max_dev_us);
+#ifdef BENCH_LOOP_PRIO
+    const int prio = BENCH_LOOP_PRIO;
+#else
+    const int prio = 1;
+#endif
+    printf("config: cpu=%d MHz, core=%d, loop prio=%d, n=%d\n",
+           CPU_MHZ, BENCH_CORE, prio, N_SAMPLES);
+    printf("expected period       : %lu cycles\n", (unsigned long)expected);
+    printf("span by cycle counter : %lu cycles (%.1f us at nominal %d MHz)\n",
+           (unsigned long)span_cycles, (double)span_cycles / CPU_MHZ, CPU_MHZ);
+    printf("span by esp_timer     : %lld us\n", (long long)span_us);
+    if (span_us > 0) {
+        printf("measured CPU clock    : %.3f MHz (should match nominal)\n",
+               (double)span_cycles / (double)span_us);
+    }
+#ifdef ENABLE_LOAD
+    printf("longest masked section: %lu cycles (%.2f us)\n",
+           (unsigned long)crit_max_cycles, (double)crit_max_cycles / CPU_MHZ);
+#endif
+    bench_report(stamps, N_SAMPLES, WARMUP, expected, CPU_MHZ);
 }
 
 void loop() {
     vTaskDelay(portMAX_DELAY);
 }
+
+#endif  // BENCH_APP == 3
