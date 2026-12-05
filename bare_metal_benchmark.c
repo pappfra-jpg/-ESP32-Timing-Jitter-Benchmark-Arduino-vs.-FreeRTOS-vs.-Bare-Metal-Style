@@ -69,6 +69,7 @@ typedef int bench_baremetal_dummy_t;   // avoids an empty translation unit
 #endif
 
 static uint32_t stamps[N_SAMPLES];
+static uint16_t gaps[N_SAMPLES];   // cycles from the stamp to a 2nd read right after the toggle (saturates at 65535)
 
 #ifdef ENABLE_ISR_LOAD
 static volatile uint32_t isr_sink = 0;
@@ -137,6 +138,10 @@ static void bare_metal_task(void *arg)
         } else {
             GPIO.out_w1tc = pin_mask;            // write-1-to-clear: pin low
         }
+        {
+            uint32_t g = esp_cpu_get_cycle_count() - stamps[i];
+            gaps[i] = (g > 65535u) ? 65535u : (uint16_t)g;
+        }
 
         // Second clock for the cross-check (taken after the toggle, so it does
         // not affect the stamps; its small cost is negligible over ~10 s).
@@ -176,6 +181,7 @@ static void bare_metal_task(void *arg)
            (double)isr_max_cycles / CPU_MHZ);
 #endif
     bench_report(stamps, N_SAMPLES, WARMUP, period_cycles, CPU_MHZ);
+    bench_report_gaps(gaps, N_SAMPLES, WARMUP, CPU_MHZ);
 
     vTaskDelete(NULL);
 }

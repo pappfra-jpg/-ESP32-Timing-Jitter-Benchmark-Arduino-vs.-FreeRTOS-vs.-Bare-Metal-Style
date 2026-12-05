@@ -49,6 +49,7 @@ _Static_assert(CONFIG_FREERTOS_HZ >= 1000, "FreeRTOS tick must be >= 1000 Hz for
 #endif
 
 static uint32_t stamps[N_SAMPLES];
+static uint16_t gaps[N_SAMPLES];   // cycles from the stamp to a 2nd read right after the toggle (saturates at 65535)
 
 #ifdef ENABLE_LOAD
 static TaskHandle_t busy_handle = NULL;
@@ -95,6 +96,10 @@ static void periodic_task(void *arg)
         stamps[i] = esp_cpu_get_cycle_count();      // stamp first, then toggle
         level = !level;
         gpio_set_level(PIN, level);
+        {
+            uint32_t g = esp_cpu_get_cycle_count() - stamps[i];
+            gaps[i] = (g > 65535u) ? 65535u : (uint16_t)g;
+        }
 
         if (i == 0)             t_first_us = esp_timer_get_time();
         if (i == N_SAMPLES - 1) t_last_us  = esp_timer_get_time();
@@ -129,6 +134,7 @@ static void periodic_task(void *arg)
            (unsigned long)crit_max_cycles, (double)crit_max_cycles / CPU_MHZ);
 #endif
     bench_report(stamps, N_SAMPLES, WARMUP, expected, CPU_MHZ);
+    bench_report_gaps(gaps, N_SAMPLES, WARMUP, CPU_MHZ);
 
     vTaskDelete(NULL);
 }

@@ -70,3 +70,32 @@ static inline void bench_report(const uint32_t *stamps, int n, int warmup,
     free(period);
     free(late);
 }
+
+/*
+ * "Read twice" check. The benchmark takes a timestamp just before the toggle and
+ * a second one right after it. The gap between them is normally a small constant
+ * (the cost of the toggle itself). If an interrupt or a task switch lands between
+ * the two reads, the toggle is delayed but the first timestamp still looks on time:
+ * the gap then becomes large. So large gaps reveal delays the main statistics miss.
+ *
+ * Limits: the second read may happen before the write has physically reached the
+ * pin, and the gap says nothing about the pin's electrical response. Only an
+ * external observer (logic analyzer) sees the real edge.
+ */
+static inline void bench_report_gaps(const uint16_t *gaps, int n, int warmup, uint32_t mhz)
+{
+    uint32_t gmin = 65535u, gmax = 0;
+    for (int i = warmup + 1; i < n; i++) {
+        if (gaps[i] < gmin) gmin = gaps[i];
+        if (gaps[i] > gmax) gmax = gaps[i];
+    }
+    int big = 0;
+    for (int i = warmup + 1; i < n; i++) {
+        if ((uint32_t)gaps[i] > gmin + mhz) big++;       // more than 1 us above the typical gap
+    }
+    int m = n - warmup - 1;
+    printf("toggle gap (stamp -> 2nd read): min=%lu max=%lu cycles (max %.2f us)%s\n",
+           (unsigned long)gmin, (unsigned long)gmax, (double)gmax / mhz,
+           gmax >= 65535u ? "  [saturated]" : "");
+    printf("samples with gap > min+1us    : %d of %d (%.2f %%)\n", big, m, 100.0 * big / m);
+}

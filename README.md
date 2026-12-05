@@ -1,149 +1,103 @@
-# ESP32 Real-Time Timing & Jitter Benchmark
+# ESP32 timing & jitter benchmark: bare-metal style vs FreeRTOS vs Arduino
 
-A multi-tier benchmarking suite for measuring scheduling determinism, interrupt latency, and clock jitter across three abstraction levels on the **ESP32** (running at **160 MHz**, `CONFIG_FREERTOS_HZ = 1000`, pinned to **Core 1**):
+A learning project on **timing determinism**: a 1 ms periodic GPIO toggle is implemented at three software layers on an ESP32-WROOM, then disturbed with different loads to see where the delay comes from.
 
-1. **Level 1 (`freertos_benchmark.c`)** — FreeRTOS + ESP-IDF HAL (`vTaskDelayUntil` + `gpio_set_level`)
-2. **Level 2 (`bare_metal_benchmark.c`)** — Bare-Metal Polling (CPU cycle counter `CCOUNT` busy-wait + direct `GPIO.out_w1ts`/`w1tc` registers)
-3. **Level 3 (`arduino_benchmark.cpp`)** — Arduino Framework (`micros()` polling + `digitalWrite` inside `loopTask`)
+> [!WARNING]
+> **Every number here was measured by the CPU it is testing.** No external instrument (logic analyzer, scope) has been used yet. The results show how regular the *software believes* its schedule is, not what happens on the pin. An analyzer would **validate** the findings, not create them: large effects are real because the toggle is executed by the same CPU that was delayed, while sub-microsecond numbers are not trustworthy. See [Limits](#limits-of-the-measurement).
 
----
+## Setup
 
-## Architecture & Test Matrix
+ESP32-WROOM dev module (rev v3.1), fixed 160 MHz, FreeRTOS tick 1000 Hz, `-O2`, benchmark pinned to core 1, toggling GPIO 26. PlatformIO espressif32 7.0.1, ESP-IDF 6.0.1 (Arduino framework version not recorded). 10,000 toggles per run, first 10 discarded (9,989 used). Measured December 2026.
 
-Each benchmark toggles **GPIO 26** every **1,000 µs (1 kHz)** for `N_SAMPLES = 10,000` iterations (~10 seconds), recording the exact CPU cycle count immediately before each pin toggle.
+## Experiment
 
-| Level | File | Wake Mechanism | GPIO Method | Supported Build Flags |
-| :--- | :--- | :--- | :--- | :--- |
-| **1** | `freertos_benchmark.c` | `vTaskDelayUntil()` (1 ms tick) | `gpio_set_level()` | `(none)`, `-DENABLE_LOAD` |
-| **2** | `bare_metal_benchmark.c` | `esp_cpu_get_cycle_count()` spin | `GPIO.out_w1ts` / `w1tc` | `(none)`, `-DENABLE_ISR_LOAD`, `-DENABLE_MASKED` |
-| **3** | `arduino_benchmark.cpp` | `micros()` spin loop | `digitalWrite()` | `(none)`, `-DENABLE_LOAD`, `-DBENCH_LOOP_PRIO=5` |
+Every test toggles the pin once per millisecond and stores the CPU cycle counter just before each toggle (160,000 cycles = 1 ms). Statistics are computed after the run, never during it. Deadlines are absolute, so a late toggle is followed by an early one and the average is always exact: that is why **percentiles** are used.
 
-### Stress Modes
-* **Idle (`none`)**: Only the benchmark task runs on `BENCH_CORE` (Core 1).
-* **Task Load (`-DENABLE_LOAD`)**: Spawns a priority-1 `busy` task on the same core performing arithmetic/RNG work and brief `portENTER_CRITICAL` spinlocks (simulating driver critical sections).
-* **ISR Load (`-DENABLE_ISR_LOAD`)**: Fires a hardware `gptimer` ISR every **137 µs** (prime period to sweep across the 1,000 µs phase) executing simulated peripheral work (~8.5 µs max).
-* **Interrupts Masked (`-DENABLE_MASKED`)**: Wraps 110 periods (~110 ms, safely under the 300 ms interrupt watchdog) in `portENTER_CRITICAL` to isolate pure hardware clock behavior.
+| | Bare-metal style | FreeRTOS (ESP-IDF) | Arduino |
+|---|---|---|---|
+| Wait method | busy-wait on cycle counter | `vTaskDelayUntil` (sleeps) | busy-wait on `micros()` |
+| Pin access | direct registers | `gpio_set_level()` | `digitalWrite()` |
+| Task priority | 5 | 5 | 1 (`loopTask`) |
+| Load tested | 137 µs timer ISR (≈ 8.5 µs long); interrupts masked | priority-1 busy task | priority-1 busy task (same priority) |
 
----
+**Truly bare metal is not possible with ESP-IDF:** the ROM and bootloader always run first and `app_main` always runs inside a FreeRTOS task, so "bare-metal style" means register-level code, one polling task and (in the masked test) interrupts off. Flash cache, shared buses and the second core remain, which makes the ESP32 a poor platform for a true bare-metal comparison. An OS-free environment (e.g. Rust `esp-hal`, not tried) or a simpler MCU would be better for that. Arduino *is* FreeRTOS. The columns differ in wait method, priority and load, not only in software layer, so they are **not a clean comparison of layers**.
 
-## Understanding the Statistics (`bench_stats.h`)
+**Metrics** (`src/bench_stats.h`): *period error* = time since the previous stamp minus 1 ms; *periods off by > 1 µs*; percentiles p50/p99/p99.9/p100; *toggle gap* = cycles between the stamp and a second counter read right after the toggle (large gaps mean something intervened).
 
-To avoid startup transients, the first `WARMUP = 10` samples are discarded, leaving `m = N_SAMPLES - WARMUP - 1` (`9,989` samples in standard runs) for analysis. All deltas use unsigned 32-bit subtraction before casting to `int32_t` to handle `CCOUNT` rollover cleanly.
+## Results
 
-### 1. Period Error (`period[k]`)
-Measures cycle-to-cycle interval consistency:
-\[\text{period}[k] = (\text{stamps}[i] - \text{stamps}[i-1]) - \text{expected\_cycles}\]
-* **Interpretation**: Shows immediate step-to-step stability. Because the schedule uses an absolute target (`vTaskDelayUntil` or `next_deadline += period`), a single late wake-up produces **two** spikes: a positive error when late, followed by an equal negative error on the next cycle as it catches back up.
-* **`periods off by > 1 us`**: Counts samples where \(\vert{}\text{period}[k]\vert{} > \text{CPU\_MHZ}\) (160 cycles at 160 MHz).
+![Results](docs/img/fig_results.png)
 
-### 2. Lateness vs. Ideal (`lateness[k]`)
-Measures phase deviation against an ideal, drift-free clock anchored at `stamps[warmup]`:
-\[\text{raw\_late}[k] = (\text{stamps}[i] - \text{stamps}[\text{warmup}]) - (i - \text{warmup}) \times \text{expected\_cycles}\]
-\[\text{lateness}[k] = \text{raw\_late}[k] - \min(\text{raw\_late})\]
-* **Interpretation**: A single delayed wake-up appears **once** rather than twice, and any long-term clock drift appears as a linear trend. Subtracting \(\min(\text{raw\_late})\) normalizes the baseline to `0.00 µs` so constant wake-up/interrupt latency offsets disappear (and if `stamps[warmup]` itself was delayed, subtracting the minimum re-anchors the grid to the earliest on-time sample).
+| Test | Periods off > 1 µs | p99 error | Worst error | Toggle cost* |
+|---|---|---|---|---|
+| Bare-metal, idle | 0 % | 0.03 µs | 0.04 µs | 8 cycles |
+| Bare-metal, IRQs masked (99 samples) | 0 % | 0.03 µs | 0.03 µs | 8 cycles |
+| Bare-metal, 137 µs ISR | 17.50 % | 11.93 µs | 12.94 µs | 8 cycles |
+| FreeRTOS, idle | 0 % | 0 | 0 | 55 cycles |
+| FreeRTOS, low-priority load | 0.20 % | 0.24 µs | 593.73 µs | 55 cycles |
+| Arduino, idle | 0 % | 0.26 µs | 0.26 µs | 77 cycles |
+| Arduino, same-priority load | 98.74 % | 573.02 µs | 581.41 µs | 77 cycles |
 
-### 3. Percentiles (`p0`, `p50`, `p99`, `p99.9`, `p100`)
-The arrays are sorted via `qsort` and sampled at `0%` (min), `50%` (median), `99%`, `99.9%`, and `100%` (worst-case max) in both raw CPU cycles and microseconds (`cycles / CPU_MHZ`).
+\*minimum gap between the two counter reads: the software cost of the toggle path (includes the second read), not the electrical edge.
 
----
+- **Idle:** all layers hold the schedule within 0.3 µs. FreeRTOS shows exactly 0, probably (unverified) because the tick and the measuring counter share a clock, so a constant delay cancels.
+- **Toggle cost** grows with the layer: ~0.05 µs (registers), ~0.34 µs (`gpio_set_level`), ~0.48 µs (`digitalWrite`).
+- **ISR:** delays about 8.75 % of toggles (1,748 off periods ÷ 2) by up to 12.96 µs. A simple model, (12.96 µs − 1 µs) / 137 µs = 8.73 %, matches, but this is only a consistency check: the 12.96 µs comes from the same run.
+- **Same-priority load (Arduino):** the error is bimodal (about ±0.58 ms) in 98.7 % of periods, consistent with every other toggle being late. Hypothesis (not verified): round-robin time slicing at the 1 ms tick, which equals the toggle period.
+- **Lower-priority load (FreeRTOS):** 99.8 % of periods are within 1 µs, but about 10 rare wake-ups are displaced by hundreds of µs. The size changed between runs (≈ 282 µs, then ≈ 594 µs), so the cause is **unknown**.
 
-## Benchmark Results (160 MHz, Core 1)
+## Limits of the measurement
 
-### Summary Table
+![Measurement chain](docs/img/fig_limits.png)
 
-| Benchmark Mode | Off > 1 µs | Period Error (`p50` / `p99` / `p100`) | Lateness vs. Ideal (`p50` / `p99` / `p100`) | Max Masked / ISR |
-| :--- | :---: | :---: | :---: | :---: |
-| **Bare-metal (Masked)** | `0.00%` | `-0.01` / `+0.04` / `+0.04 µs` | `0.03` / `0.04` / `0.04 µs` | — |
-| **Bare-metal (Idle)** | `0.00%` | `0.00` / `0.00` / `0.00 µs` | `0.00` / `0.00` / `0.00 µs` | — |
-| **Bare-metal (ISR 137 µs)** | `17.50%` | `0.00` / `+11.70` / `+12.70 µs` | `0.00` / `+11.70` / `+12.70 µs` | `8.48 µs` (ISR) |
-| **FreeRTOS + HAL (Idle)** | `0.00%` | `0.00` / `0.00` / `0.00 µs` | `0.00` / `0.00` / `0.00 µs` | — |
-| **FreeRTOS + HAL (Load)** | `0.22%` | `0.00` / `+0.24` / `+281.86 µs` | `281.73` / `281.97` / `292.07 µs` | `35.21 µs` (Crit) |
-| **Arduino (Idle, Prio 1)** | `0.00%` | `-0.05` / `+0.05` / `+0.05 µs` | `0.00` / `0.05` / `0.05 µs` | — |
-| **Arduino (Load, Prio 1)** | `98.74%` | `+0.21` / `+588.88` / `+598.19 µs` | `0.53` / `589.04` / `598.69 µs` | `1014.43 µs` (Crit) |
-| **Arduino (Load, Prio 5)** | `0.00%` | `0.00` / `0.00` / `0.00 µs` | `0.00` / `0.00` / `0.00 µs` | `0.00 µs` *(starved)* |
+**How much to trust each finding without an analyzer:**
 
----
+| Finding | Confidence |
+|---|---|
+| ISR delays ~9 % of toggles by up to ~13 µs | **High** that it happens and for the order of magnitude; exact size unvalidated |
+| Same-priority load delays alternate toggles by ~0.58 ms (Arduino) | **High** that it happens; the time-slicing cause is a hypothesis |
+| Toggle cost 8 / 55 / 77 cycles | **Medium-high**: CPU-side path cost, includes the second read |
+| Rare FreeRTOS outliers of hundreds of µs | **Medium**: probably real, cause unknown |
+| Idle jitter below 0.3 µs, FreeRTOS exactly 0 | **Low**: shared clocks and the observer effect dominate |
+| Absolute latency to the pin edge | **Not measured** |
 
-### Graphical Comparison
+Why the large effects are credible: a delayed CPU cannot toggle the pin early. The remaining unobserved part (register write to electrical edge) is expected to be small, but it has not been measured. The gap check bounds the stamp-to-write window: the largest gap seen was 86 cycles (0.54 µs).
 
-#### 1. Worst-Case Lateness vs. Ideal (`p100` Jitter, Log-Scaled Visual)
-```text
-Bare-metal (Masked)      |▏ 0.04 µs
-Bare-metal (Idle)        |  0.00 µs
-FreeRTOS + HAL (Idle)    |  0.00 µs
-Arduino (Idle, Prio 1)   |▏ 0.05 µs
-Arduino (Load, Prio 5)*  |  0.00 µs  (*busy_task starved)
-Bare-metal (ISR 137 µs)  |███ 12.70 µs
-FreeRTOS + HAL (Load)    |██████████████████████████████ 292.07 µs
-Arduino (Load, Prio 1)   |████████████████████████████████████████████████████████████ 598.69 µs
-                         +---------+---------+---------+---------+---------+---------+
-                         0        100       200       300       400       500       600 µs
+1. **No independent observer.** The timestamp is taken before the toggle by the CPU being disturbed. It shows when the code read the clock, not when the pin changed.
+2. **The cross-checks are not independent.** Cycle counter vs `esp_timer` (160.000 MHz) uses the same crystal, so only the multiplier is checked. The gap check only covers the short window between stamp and write. The ISR model reuses its own data.
+3. **Constant delays are invisible.** They cancel in every metric: absolute latency from deadline to pin edge is **not measured**.
+4. **The measurement changes the result.** Between the two runs only the second counter read was added, and the idle worst error moved from 0 to 6 cycles (bare-metal) and from 8 to 42 cycles (Arduino). Sub-microsecond numbers are specific to one build. I did not re-run the old firmware to separate this from run-to-run variation.
+5. **Few runs.** Two runs per configuration. The ISR off-count was identical (1,748) in both, the FreeRTOS-load deviations were not (282 µs vs 594 µs).
+6. **Known tooling flaws.** Lateness is referenced to the minimum, which shifts the baseline in the FreeRTOS-load row (use period error). "Longest masked section" is measured outside the lock, so it includes preemption (35 µs FreeRTOS, 1,017 µs Arduino are upper bounds). Only percentiles are stored, not raw data. The masked test has only 99 samples. The `arduino_load_prio5` environment is **invalid** (the load never ran) and is kept only for transparency.
+
+**Not claimed:** the real edge timing on the pin, absolute latency, crystal accuracy, "Arduino is slower than FreeRTOS", or that differences below 1 µs are meaningful.
+
+**How to validate:** put a logic analyzer on GPIO 26 and compare edge-to-edge intervals with the tables above. A 24 MS/s analyzer (41.7 ns) can check the µs-scale findings (13 µs ISR delay, 0.6 ms Arduino delays) but not ±6 cycles (37.5 ns). A hardware capture loopback (e.g. MCPWM or RMT) is a partially independent alternative (not yet checked for ESP-IDF 6.0.1).
+
+## Reproduce
+
+Each test is a PlatformIO environment; flash one at a time and read the `===` line of the output to confirm which test ran:
+
+```
+pio run -e baremetal_idle -t upload -t monitor
 ```
 
-#### 2. Tail Latency (`p99` Lateness vs. Ideal)
-```text
-Bare-metal (Masked)      |▏ 0.04 µs
-Bare-metal (Idle)        |  0.00 µs
-FreeRTOS + HAL (Idle)    |  0.00 µs
-Arduino (Idle, Prio 1)   |▏ 0.05 µs
-Bare-metal (ISR 137 µs)  |██ 11.70 µs
-FreeRTOS + HAL (Load)    |████████████████████████████ 281.97 µs
-Arduino (Load, Prio 1)   |███████████████████████████████████████████████████████████ 589.04 µs
-                         +---------+---------+---------+---------+---------+---------+
-                         0        100       200       300       400       500       600 µs
+`baremetal_idle`, `baremetal_isr`, `baremetal_masked`, `freertos_idle`, `freertos_load`, `arduino_idle`, `arduino_load`. After changing `sdkconfig.defaults`, delete `.pio/` and `sdkconfig.*`. Press EN on the board to repeat a run. ESP-IDF environments select their source file in `src/CMakeLists.txt` (`build_src_filter` does not work with ESP-IDF).
+
+```
+├── CMakeLists.txt   platformio.ini   sdkconfig.defaults
+├── src/             CMakeLists.txt, bench_stats.h, bare_metal_benchmark.c,
+│                    freertos_benchmark.c, arduino_benchmark.cpp
+├── results/         raw output of run 1 and run 2
+└── docs/            make_figures.py, img/
 ```
 
-#### 3. Percentage of Periods Off by > 1 µs
-```text
-Bare-metal (Masked)      |   0.00 %
-Bare-metal (Idle)        |   0.00 %
-FreeRTOS + HAL (Idle)    |   0.00 %
-Arduino (Idle, Prio 1)   |   0.00 %
-Arduino (Load, Prio 5)*  |   0.00 %
-FreeRTOS + HAL (Load)    |▏  0.22 %  (22 / 9,989 samples)
-Bare-metal (ISR 137 µs)  |██████████▌ 17.50 % (1,748 / 9,989 samples)
-Arduino (Load, Prio 1)   |███████████████████████████████████████████████████████████▍ 98.74 %
-                         +---------+---------+---------+---------+---------+---------+
-                         0%       20%       40%       60%       80%       100%
-```
+## Next steps
 
----
+- [ ] Validate with a logic analyzer
+- [ ] Fix `arduino_load_prio5` (needs a sleeping periodic task and a load that really runs) and add a polling FreeRTOS variant, so the wait method stops being a confounder
+- [ ] Store raw per-period data; reference lateness to the median; measure the critical section inside the lock
+- [ ] Investigate the FreeRTOS outliers; repeat each test ≥ 5 times
+- [ ] Optional: a true OS-free run (or a simpler MCU) for the bare-metal comparison
 
-## Key Engineering Insights
-
-1. **Cooperative RTOS Blocking vs. Spin-Waiting (`Arduino Prio 1` vs. `Prio 5`)**:
-   * At default priority (`1`), Arduino's `loopTask` shares Core 1 equally with `busy_task`. FreeRTOS time-slices them every 1 ms tick, causing **98.74%** of periods to miss by up to **~598 µs**.
-   * Raising `loopTask` to priority `5` eliminates jitter (`0.00 µs`), **but completely starves** `busy_task` (`0 cycles` executed) because `micros()` busy-waiting never yields. In production, use `vTaskDelayUntil()` (Level 1) so lower-priority tasks and the Task Watchdog (`TWDT`) can run.
-2. **Why `FreeRTOS + HAL (Load)` shows `p50 = 281.73 µs` lateness**:
-   * Notice that `period error` has `p50 = 0.00 µs` and only `0.22%` of periods off by > 1 µs, yet median lateness is `281.73 µs`. This occurs because `stamps[warmup]` itself was delayed by ~281.73 µs during an early preemption, while subsequent ticks snapped back to the exact 1 ms hardware tick grid (`min_late = -281.73 µs`), shifting the normalized zero-baseline.
-3. **Hardware ISR Preemption (`Bare-metal ISR Load`)**:
-   * Even without RTOS context switches, a 137 µs hardware timer ISR (~8.48 µs body + interrupt entry/exit overhead) hits 17.5% of polling deadlines, bounding worst-case jitter to **12.70 µs**.
-
----
-
-## Building & Running (PlatformIO)
-
-Configure `platformio.ini` using `BENCH_APP` and `BENCH_DEFS`:
-
-```ini
-; Example: ESP-IDF FreeRTOS Benchmark with Load
-[env:freertos_load]
-platform = espressif32
-framework = espidf
-board = esp32dev
-board_build.cmake_extra_args = -DBENCH_APP=1 -DBENCH_DEFS=ENABLE_LOAD
-
-; Example: ESP-IDF Bare-Metal with 137 us ISR Load
-[env:baremetal_isr]
-platform = espressif32
-framework = espidf
-board = esp32dev
-board_build.cmake_extra_args = -DBENCH_APP=2 -DBENCH_DEFS=ENABLE_ISR_LOAD
-
-; Example: Arduino Framework with Load at Priority 5
-[env:arduino_load_p5]
-platform = espressif32
-framework = arduino
-board = esp32dev
-build_flags = -DBENCH_APP=3 -DENABLE_LOAD -DBENCH_LOOP_PRIO=5
-```
+No license chosen yet.
