@@ -1,4 +1,4 @@
-# ESP32 timing & jitter benchmark: bare-metal style vs FreeRTOS vs Arduino
+# ESP32 timing & jitter benchmark: bare-metal style vs FreeRTOS vs Arduino - phase 1
 
 A learning project on **timing determinism**: a 1 ms periodic GPIO toggle is implemented at three software layers on an ESP32-WROOM, then disturbed with different loads to see where the delay comes from.
 
